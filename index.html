@@ -1359,7 +1359,8 @@ function payrollTable(rows){
       '<td class="num" data-l="خصومات"><input type="number" min="0" step="10" value="' + r.deductions + '" data-ded="' + r.id + '" style="width:92px;padding:5px 8px;font-size:13px"></td>' +
       '<td class="num" data-l="خصم الغياب">' + num(r.absenceDeduction) + '<div class="tiny muted">' + r.absenceDays + ' يوم</div></td>' +
       '<td class="num" data-l="الصافي"><b>' + num(r.net) + ' ج.م</b></td>' +
-      '<td class="cell-actions"><button class="btn ghost small" data-slip="' + r.empId + '" type="button">كشف المرتب</button></td>' +
+      '<td class="cell-actions"><button class="btn ghost small" data-slip="' + r.empId + '" type="button">كشف المرتب</button>' +
+        '<button class="btn ghost small" data-emp-xlsx="' + r.empId + '" type="button">تصدير Excel</button></td>' +
     '</tr>';
   }).join('');
   var t = payrollTotals(rows);
@@ -1398,6 +1399,7 @@ function viewPayroll(){
     '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
       '<input type="month" id="payMonth" value="' + mkey + '" style="width:auto">' +
       (rows.length ? '<button class="btn ghost" id="runPayroll" type="button">إعادة الحساب</button>' +
+                     '<button class="btn primary" id="exportXlsx" type="button">تصدير Excel</button>' +
                      '<button class="btn ghost" id="exportCsv" type="button">تصدير CSV</button>' : '') +
     '</div></div>' +
   '<div class="card">' + content + '</div>';
@@ -1414,6 +1416,8 @@ function bindPayroll(){
   });
   var ex = $('#exportCsv');
   if(ex) ex.addEventListener('click', function(){ exportPayrollCsv(state.payMonth); });
+  var exx = $('#exportXlsx');
+  if(exx) exx.addEventListener('click', function(){ exportPayrollXlsx(state.payMonth); });
   $$('[data-ded]').forEach(function(inp){
     inp.addEventListener('change', function(){
       var id = inp.getAttribute('data-ded');
@@ -1431,7 +1435,347 @@ function bindPayroll(){
   $$('[data-slip]').forEach(function(b){
     b.addEventListener('click', function(){ openPayslip(b.getAttribute('data-slip'), state.payMonth); });
   });
+  $$('[data-emp-xlsx]').forEach(function(b){
+    b.addEventListener('click', function(){ exportEmployeeXlsx(b.getAttribute('data-emp-xlsx'), state.payMonth); });
+  });
 }
+
+/* ===== XLSX export (self-contained, no external library) ===== */
+function xlsxEsc(v){
+  return String(v == null ? '' : v)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/\r?\n/g,'&#10;');
+}
+function xlsxColName(i){
+  var s=''; i=i+1;
+  while(i>0){ var m=(i-1)%26; s=String.fromCharCode(65+m)+s; i=Math.floor((i-1)/26); }
+  return s;
+}
+var XLSX_CRC_TABLE = (function(){
+  var t=[], c, n, k;
+  for(n=0;n<256;n++){ c=n; for(k=0;k<8;k++){ c = (c&1) ? (0xEDB88320 ^ (c>>>1)) : (c>>>1); } t[n]=c>>>0; }
+  return t;
+})();
+function xlsxCrc32(bytes){
+  var crc = 0xFFFFFFFF;
+  for(var i=0;i<bytes.length;i++){ crc = (crc>>>8) ^ XLSX_CRC_TABLE[(crc ^ bytes[i]) & 0xFF]; }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+/* Minimal ZIP writer, store-only (no compression) — enough for an xlsx package */
+function xlsxZip(files){
+  var enc = new TextEncoder();
+  var chunks = [], central = [], offset = 0;
+  files.forEach(function(f){
+    var name = enc.encode(f.name);
+    var data = f.data;
+    var crc = xlsxCrc32(data);
+    var size = data.length;
+    var local = new Uint8Array(30 + name.length);
+    var dv = new DataView(local.buffer);
+    dv.setUint32(0, 0x04034b50, true);
+    dv.setUint16(4, 20, true);
+    dv.setUint16(6, 0x0800, true);
+    dv.setUint16(8, 0, true);
+    dv.setUint16(10, 0, true);
+    dv.setUint16(12, 0x21, true);
+    dv.setUint32(14, crc, true);
+    dv.setUint32(18, size, true);
+    dv.setUint32(22, size, true);
+    dv.setUint16(26, name.length, true);
+    dv.setUint16(28, 0, true);
+    local.set(name, 30);
+    chunks.push(local, data);
+
+    var cen = new Uint8Array(46 + name.length);
+    var cv = new DataView(cen.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x21, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, name.length, true);
+    cv.setUint32(42, offset, true);
+    cen.set(name, 46);
+    central.push(cen);
+    offset += local.length + size;
+  });
+  var cdSize = 0;
+  central.forEach(function(c){ cdSize += c.length; });
+  var eocd = new Uint8Array(22);
+  var ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, central.length, true);
+  ev.setUint16(10, central.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  return chunks.concat(central, [eocd]);
+}
+/* style indexes: 0 plain | 1 header | 2 text cell | 3 number cell | 4 title | 5 subtitle | 6 label | 7 value */
+function xlsxStylesXml(){
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<fonts count="4">' +
+        '<font><sz val="11"/><color rgb="FF12263A"/><name val="Calibri"/><family val="2"/></font>' +
+        '<font><b/><sz val="11"/><color rgb="FF0A544B"/><name val="Calibri"/><family val="2"/></font>' +
+        '<font><b/><sz val="14"/><color rgb="FF12263A"/><name val="Calibri"/><family val="2"/></font>' +
+        '<font><sz val="10"/><color rgb="FF64748B"/><name val="Calibri"/><family val="2"/></font>' +
+      '</fonts>' +
+      '<fills count="4">' +
+        '<fill><patternFill patternType="none"/></fill>' +
+        '<fill><patternFill patternType="gray125"/></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFE6F4F1"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFF2F5F7"/><bgColor indexed="64"/></patternFill></fill>' +
+      '</fills>' +
+      '<borders count="2">' +
+        '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+        '<border>' +
+          '<left style="thin"><color rgb="FFB7C4CC"/></left>' +
+          '<right style="thin"><color rgb="FFB7C4CC"/></right>' +
+          '<top style="thin"><color rgb="FFB7C4CC"/></top>' +
+          '<bottom style="thin"><color rgb="FFB7C4CC"/></bottom>' +
+          '<diagonal/>' +
+        '</border>' +
+      '</borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="8">' +
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+      '</cellXfs>' +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+    '</styleSheet>';
+}
+function xlsxCellXml(ref, cell){
+  if(!cell) return '';
+  if(cell.t === 'n'){
+    var n = Number(cell.v);
+    if(!isFinite(n)) n = 0;
+    return '<c r="' + ref + '" s="' + (cell.s === undefined ? 3 : cell.s) + '"><v>' + n + '</v></c>';
+  }
+  var txt = (cell.v == null) ? '' : String(cell.v);
+  var st = (cell.s === undefined ? 2 : cell.s);
+  if(txt === '') return '<c r="' + ref + '" s="' + st + '"/>';
+  return '<c r="' + ref + '" s="' + st + '" t="inlineStr"><is><t xml:space="preserve">' + xlsxEsc(txt) + '</t></is></c>';
+}
+function xlsxSheetXml(opts){
+  var widths = opts.widths || [];
+  var rows = opts.rows || [];
+  var cols = '<cols>' + widths.map(function(w, i){
+    return '<col min="' + (i+1) + '" max="' + (i+1) + '" width="' + w + '" customWidth="1"/>';
+  }).join('') + '</cols>';
+  var body = rows.map(function(row, ri){
+    var rn = ri + 1;
+    var cells = (row.cells || []).map(function(c, ci){
+      return xlsxCellXml(xlsxColName(ci) + rn, c);
+    }).join('');
+    var h = row.h ? ' ht="' + row.h + '" customHeight="1"' : '';
+    return '<row r="' + rn + '"' + h + '>' + cells + '</row>';
+  }).join('');
+  var maxCols = 1;
+  rows.forEach(function(r){ if(r.cells && r.cells.length > maxCols) maxCols = r.cells.length; });
+  var dim = 'A1:' + xlsxColName(maxCols - 1) + Math.max(rows.length, 1);
+  var filter = opts.filter ? '<autoFilter ref="A1:' + xlsxColName(maxCols - 1) + rows.length + '"/>' : '';
+  var merges = '';
+  if(opts.merges && opts.merges.length){
+    merges = '<mergeCells count="' + opts.merges.length + '">' +
+      opts.merges.map(function(m){ return '<mergeCell ref="' + m + '"/>'; }).join('') +
+      '</mergeCells>';
+  }
+  var pane = '';
+  if(opts.freezeRows){
+    var top = opts.freezeRows + 1;
+    pane = '<pane ySplit="' + opts.freezeRows + '" topLeftCell="A' + top + '" activePane="bottomLeft" state="frozen"/>' +
+           '<selection pane="bottomLeft" activeCell="A' + top + '" sqref="A' + top + '"/>';
+  }
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>' +
+      '<dimension ref="' + dim + '"/>' +
+      '<sheetViews><sheetView rightToLeft="1" tabSelected="1" workbookViewId="0">' + pane + '</sheetView></sheetViews>' +
+      '<sheetFormatPr defaultRowHeight="18"/>' +
+      cols +
+      '<sheetData>' + body + '</sheetData>' +
+      filter +
+      merges +
+      '<printOptions horizontalCentered="1"/>' +
+      '<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>' +
+      '<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>' +
+    '</worksheet>';
+}
+function xlsxPackage(sheetXml, sheetName){
+  var enc = new TextEncoder();
+  var name = String(sheetName || 'Sheet1').replace(/[\\\/\?\*\[\]:]/g, ' ').slice(0, 31) || 'Sheet1';
+  var workbook =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+      '<workbookPr/>' +
+      '<bookViews><workbookView/></bookViews>' +
+      '<sheets><sheet name="' + xlsxEsc(name) + '" sheetId="1" r:id="rId1"/></sheets>' +
+    '</workbook>';
+  var wbRels =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+    '</Relationships>';
+  var rootRels =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '</Relationships>';
+  var contentTypes =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+    '</Types>';
+  return xlsxZip([
+    { name: '[Content_Types].xml', data: enc.encode(contentTypes) },
+    { name: '_rels/.rels', data: enc.encode(rootRels) },
+    { name: 'xl/workbook.xml', data: enc.encode(workbook) },
+    { name: 'xl/_rels/workbook.xml.rels', data: enc.encode(wbRels) },
+    { name: 'xl/styles.xml', data: enc.encode(xlsxStylesXml()) },
+    { name: 'xl/worksheets/sheet1.xml', data: enc.encode(sheetXml) }
+  ]);
+}
+function xlsxDownload(parts, filename){
+  var blob = new Blob(parts, { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 2000);
+}
+function xlsxRound(v){ var n = Number(v); if(!isFinite(n)) n = 0; return Math.round(n*100)/100; }
+
+/* ---- payroll sheet (all employees, selected month) ---- */
+function buildPayrollXlsx(rows, mkey){
+  var headers = ['الموظف','القسم','الأساسي','ساعات إضافية','قيمة الإضافي','خصومات','أيام غياب','خصم الغياب','الصافي'];
+  var widths  = [30, 20, 13, 13, 15, 11, 11, 14, 14];
+  var isNum   = [false, false, true, true, true, true, true, true, true];
+  var sheetRows = [{
+    h: 26,
+    cells: headers.map(function(h){ return { v: h, s: 1 }; })
+  }];
+  rows.forEach(function(r){
+    var vals = [r.name, r.dept, xlsxRound(r.base), xlsxRound(r.otHours), xlsxRound(r.overtime),
+                xlsxRound(r.deductions), xlsxRound(r.absenceDays), xlsxRound(r.absenceDeduction), xlsxRound(r.net)];
+    sheetRows.push({
+      h: 22,
+      cells: vals.map(function(v, i){
+        return isNum[i] ? { v: v, t: 'n', s: 3 } : { v: v, s: 2 };
+      })
+    });
+  });
+  var xml = xlsxSheetXml({ widths: widths, rows: sheetRows, freezeRows: 1, filter: true });
+  return xlsxPackage(xml, 'مرتبات ' + mkey);
+}
+function exportPayrollXlsx(mkey){
+  var rows = payrollFor(mkey);
+  if(!rows.length){ toast('مفيش مرتبات محسوبة للشهر ده'); return; }
+  try {
+    xlsxDownload(buildPayrollXlsx(rows, mkey), 'payroll-' + mkey + '.xlsx');
+    toast('تم تصدير ملف Excel');
+  } catch(e){ toast('التصدير غير متاح في هذا المتصفح'); }
+}
+
+/* ---- single employee sheet (selected month) ---- */
+function xlsxSafeName(s){
+  return String(s == null ? '' : s).trim().replace(/[\\\/:\*\?"<>\|\r\n\t]+/g, '-').replace(/\s+/g, '_').slice(0, 40);
+}
+function empPayrollRow(empId, mkey){
+  var r = null;
+  db.payroll.forEach(function(x){ if(x.empId === empId && x.month === mkey) r = x; });
+  if(r) return r;
+  var e = getEmp(empId);
+  if(!e) return null;
+  var c = computePayroll(empId, mkey);
+  return { id: 'P-' + empId + '-' + mkey, month: mkey, empId: empId, name: e.name, dept: e.dept, title: e.title,
+           base: c.base, otHours: c.otHours, overtime: c.overtime, deductions: 0, note: '',
+           absenceDays: c.absent, absenceDeduction: c.absenceDeduction,
+           net: Math.round((c.base + c.overtime - c.absenceDeduction)*100)/100 };
+}
+function buildEmployeeXlsx(empId, mkey){
+  var emp = getEmp(empId);
+  var row = empPayrollRow(empId, mkey);
+  if(!emp || !row) return null;
+  var sum = summaryFor(empId, mkey);
+  var s = db.settings;
+  var rows = [];
+  function titleRow(txt, sub){
+    rows.push({ h: 30, cells: [{ v: txt, s: 4 }, { v: '', s: 4 }] });
+    if(sub) rows.push({ h: 20, cells: [{ v: sub, s: 5 }, { v: '', s: 5 }] });
+    rows.push({ h: 8, cells: [{ v: '', s: 0 }, { v: '', s: 0 }] });
+  }
+  function section(txt){
+    rows.push({ h: 24, cells: [{ v: txt, s: 1 }, { v: '', s: 1 }] });
+  }
+  function line(label, value, numeric){
+    rows.push({ h: 22, cells: [
+      { v: label, s: 6 },
+      numeric ? { v: xlsxRound(value), t: 'n', s: 7 } : { v: value, s: 7 }
+    ]});
+  }
+  titleRow('كشف مرتب — ' + emp.name, (s.company || '') + ' · شهر ' + fmtMonth(mkey));
+  section('بيانات الموظف');
+  line('الاسم', emp.name);
+  line('كود الموظف', emp.code || '—');
+  line('القسم', emp.dept || '—');
+  line('الوظيفة', emp.title || '—');
+  line('تاريخ التعيين', emp.hireDate ? fmtDate(emp.hireDate) : '—');
+  line('الشهر', fmtMonth(mkey));
+  section('الحضور والانصراف');
+  line('أيام العمل في الشهر', sum.workdays, true);
+  line('أيام الحضور', sum.present, true);
+  line('أيام الغياب', sum.absent, true);
+  line('أيام الإجازة', sum.leaveDays, true);
+  line('مرات التأخير', sum.late, true);
+  line('نسبة الحضور %', sum.rate, true);
+  line('ساعات إضافية', xlsxRound(row.otHours), true);
+  section('المرتب');
+  line('الراتب الأساسي', xlsxRound(row.base), true);
+  line('قيمة الساعات الإضافية', xlsxRound(row.overtime), true);
+  line('خصومات أخرى', xlsxRound(row.deductions), true);
+  line('خصم الغياب (' + row.absenceDays + ' يوم)', xlsxRound(row.absenceDeduction), true);
+  line('الصافي المستحق', xlsxRound(row.net), true);
+
+  var xml = xlsxSheetXml({
+    widths: [26, 34],
+    rows: rows,
+    freezeRows: 3,
+    merges: ['A1:B1','A2:B2'].concat(rows.map(function(r, i){
+      var isSection = r.cells && r.cells.length === 2 && r.cells[0].s === 1;
+      return isSection ? ('A' + (i+1) + ':B' + (i+1)) : null;
+    }).filter(Boolean))
+  });
+  return xlsxPackage(xml, ('مرتب ' + emp.name).slice(0, 31));
+}
+function exportEmployeeXlsx(empId, mkey){
+  mkey = mkey || state.payMonth;
+  var emp = getEmp(empId);
+  var parts = buildEmployeeXlsx(empId, mkey);
+  if(!parts){ toast('مفيش بيانات للموظف ده في الشهر المختار'); return; }
+  try {
+    xlsxDownload(parts, 'payroll-' + mkey + '-' + xlsxSafeName(emp.name || emp.code || empId) + '.xlsx');
+    toast('تم تصدير ملف Excel للموظف');
+  } catch(e){ toast('التصدير غير متاح في هذا المتصفح'); }
+}
+/* ===== end XLSX export ===== */
+
 function exportPayrollCsv(mkey){
   var rows = payrollFor(mkey);
   var lines = [['الموظف','القسم','الأساسي','ساعات إضافية','قيمة الإضافي','خصومات','أيام غياب','خصم الغياب','الصافي'].join(',')];
@@ -1477,11 +1821,14 @@ function openPayslip(empId, mkey){
     '<div class="sign-row"><div>توقيع الموظف</div><div>المحاسب</div><div>مدير المصنع</div></div>' +
   '</div></div>' +
   '<div class="modal-foot"><button class="btn primary" id="printSlip" type="button">طباعة الكشف</button>' +
+    '<button class="btn ghost" id="slipXlsx" type="button">تصدير Excel</button>' +
     '<button class="btn ghost" type="button" data-cancel>إغلاق</button></div>';
   openModal(html, true);
   var root = $('#modalRoot');
   $('[data-cancel]', root).addEventListener('click', closeModal);
   $('#printSlip', root).addEventListener('click', function(){ window.print(); });
+  var sx = $('#slipXlsx', root);
+  if(sx) sx.addEventListener('click', function(){ exportEmployeeXlsx(empId, mkey); });
 }
 /* ================= Settings ================= */
 function viewSettings(){
